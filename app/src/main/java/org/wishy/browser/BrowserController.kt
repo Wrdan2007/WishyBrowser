@@ -274,7 +274,19 @@ class BrowserController(
     @SuppressLint("SetJavaScriptEnabled")
     @Suppress("DEPRECATION")
     private fun createWeb(): WebView {
-        val w = WebView(activity)
+        val w = object : WebView(activity) {
+            override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_SCROLL &&
+                    (event.metaState and KeyEvent.META_CTRL_ON) != 0 && canPageZoom()) {
+                    val delta = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    if (delta != 0f) {
+                        changePageZoom(if (delta > 0f) 10 else -10)
+                        return true
+                    }
+                }
+                return super.onGenericMotionEvent(event)
+            }
+        }
         w.setBackgroundColor(Color.BLACK)          // no white flash while a page loads
         w.overScrollMode = View.OVER_SCROLL_NEVER
         w.isVerticalScrollBarEnabled = false
@@ -733,6 +745,27 @@ class BrowserController(
         notify(NoteKind.INFO, if (on) "Desktop site on" else "Mobile site on", "Reloading the page", Sym.DesktopWindows)
     }
 
+    // Page zoom is independent of WebSettings.textZoom. CSS zoom reflows the page.
+    private val zoomPrefs = activity.getSharedPreferences("page_zoom", android.content.Context.MODE_PRIVATE)
+
+    private fun canPageZoom(): Boolean = !uiOwnsKeys && !isFullScreen &&
+        !showOnboarding && pageHost.isNotEmpty() && webRef != null
+
+    private fun applyPageZoom(view: WebView, address: String?) {
+        val host = runCatching { Uri.parse(address ?: "").host?.lowercase() }.getOrNull() ?: return
+        val percent = zoomPrefs.getInt(host, 100).coerceIn(50, 200)
+        view.evaluateJavascript("(function(){var e=document.documentElement;if(e){if($percent===100){if(e.dataset.wyPageZoom){e.style.removeProperty('zoom');delete e.dataset.wyPageZoom;}}else{e.style.setProperty('zoom','${percent}%','important');e.dataset.wyPageZoom='1';}}})()", null)
+    }
+
+    private fun changePageZoom(delta: Int, reset: Boolean = false) {
+        if (!canPageZoom()) return
+        val host = pageHost
+        val percent = if (reset) 100 else (zoomPrefs.getInt(host, 100) + delta).coerceIn(50, 200)
+        zoomPrefs.edit().apply { if (percent == 100) remove(host) else putInt(host, percent) }.apply()
+        applyPageZoom(web, url)
+        toast("Page zoom $percent%")
+    }
+
     fun cycleTextSize() {
         val scales = Prefs.TEXT_SCALES
         val i = scales.indexOfFirst { it >= textScale - 0.01f }.coerceAtLeast(0)
@@ -983,7 +1016,10 @@ class BrowserController(
             inject(view)
         }
 
-        override fun onPageCommitVisible(view: WebView, u: String?) = inject(view)
+        override fun onPageCommitVisible(view: WebView, u: String?) {
+            inject(view)
+            applyPageZoom(view, u)
+        }
 
         override fun doUpdateVisitedHistory(view: WebView, u: String?, isReload: Boolean) {
             if (u != null) this@BrowserController.url = u
@@ -993,6 +1029,7 @@ class BrowserController(
 
         override fun onPageFinished(view: WebView, u: String?) {
             inject(view)
+            applyPageZoom(view, u)
             loading = false; progress = 100
             canGoBack = view.canGoBack(); canGoForward = view.canGoForward()
             if (u == null || u.startsWith("about:")) return
@@ -1366,6 +1403,19 @@ class BrowserController(
         if (prompt != null) return false
 
         if (event.isCtrlPressed) {
+            if (canPageZoom()) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_EQUALS, KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_NUMPAD_ADD -> {
+                        if (down) changePageZoom(10); return true
+                    }
+                    KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> {
+                        if (down) changePageZoom(-10); return true
+                    }
+                    KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> {
+                        if (first) changePageZoom(0, reset = true); return true
+                    }
+                }
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_D -> { if (first) toggleBookmark(); return true }
                 KeyEvent.KEYCODE_B -> { if (first) openPage(Page.BOOKMARKS); return true }
